@@ -103,7 +103,8 @@ async function encodeAndWriteToDisk(
 
   // No size limit here: whether a transaction is too large to prove is judged
   // by decode-blocks, whose dry run of the proof submission runs out of gas if
-  // it is.
+  // it is. Real oversized transactions seen by this script are listed in
+  // tests/common/large-transactions.ts.
   writeFileSync(`${pathToStoreJson}/${blockNumber}/${txHash}.txt`, encodedData + '\n', {
     flag: 'w',
   });
