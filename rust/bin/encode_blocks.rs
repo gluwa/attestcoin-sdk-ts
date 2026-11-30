@@ -86,6 +86,19 @@ impl RateLimiter {
     }
 }
 
+/// Reads `ENCODE_DEPTH`: how many blocks behind the head to encode. For every
+/// new head N the block N - ENCODE_DEPTH is encoded instead, so the blocks handed
+/// to decode-blocks are old enough to be attested already and their proofs exist.
+/// Unset means 0, i.e. encode the head itself.
+fn encode_depth_from_env() -> Result<u64> {
+    match env::var("ENCODE_DEPTH") {
+        Ok(raw) if !raw.is_empty() => raw.parse().map_err(|_| {
+            anyhow::anyhow!("ENCODE_DEPTH must be a non-negative integer, got '{raw}'")
+        }),
+        _ => Ok(0),
+    }
+}
+
 async fn encode_transaction(
     provider: impl Provider,
     limiter: &RateLimiter,
@@ -281,8 +294,10 @@ async fn main() -> Result<()> {
     let start = SystemTime::now();
     let timeout_minutes: u64 = env::var("TIMEOUT_MINUTES").unwrap_or("2".into()).parse()?;
     let limiter = RateLimiter::from_env()?;
+    let depth = encode_depth_from_env()?;
     println!("=== starting with timeout {timeout_minutes:?} mins ...");
     println!("=== RPC rate limit: {}", limiter.describe());
+    println!("=== encoding {depth} blocks behind the head");
 
     fs::create_dir_all(args.path_to_store_json.clone())?;
 
@@ -308,16 +323,26 @@ async fn main() -> Result<()> {
         // current head so every intermediate block is encoded, giving a near
         // 1:1 mapping with the ethers encoder (which backfills the same way).
         let from = last_seen_block.map_or(block.number, |last| last + 1);
-        for block_number in from..=block.number {
-            let _ = block_handler(
-                provider.clone(),
-                limiter.clone(),
-                block_number,
-                args.path_to_store_json.clone(),
-            )
-            .await;
+        for head_number in from..=block.number {
+            // The head only tells us a new block exists; encoding an older one
+            // costs the same RPC calls, since every block is fetched by number.
+            match head_number.checked_sub(depth) {
+                Some(block_number) => {
+                    println!("head --- {head_number:?}");
+                    let _ = block_handler(
+                        provider.clone(),
+                        limiter.clone(),
+                        block_number,
+                        args.path_to_store_json.clone(),
+                    )
+                    .await;
+                }
+                None => println!(
+                    "... head {head_number} is fewer than {depth} blocks from genesis; nothing to encode yet"
+                ),
+            }
 
-            last_seen_block = Some(block_number);
+            last_seen_block = Some(head_number);
 
             let current = start.elapsed()?;
             if current.as_secs() >= timeout_minutes * 60 {

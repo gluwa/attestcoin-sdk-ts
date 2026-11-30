@@ -167,9 +167,9 @@ async function decodeFromDisk(
 }
 
 /**
- * Blocks newer than the latest attestation have no proof yet, and this workflow
- * deliberately encodes the newest blocks it can find, so most skips are
- * expected — see {@link isExpectedProofSkip}. Skipping proofs for blocks that
+ * Blocks newer than the latest attestation have no proof yet, so skips for them
+ * are expected — see {@link isExpectedProofSkip}. The workflows encode
+ * ENCODE_DEPTH blocks behind the head so that these should be rare. Skipping proofs for blocks that
  * *are* attested is the symptom worth failing on: the proof should exist, so
  * the prover is not doing its job and the verification-gas check is only
  * pretending to run. Fail once that rate stays high over a conclusive sample.
@@ -310,13 +310,13 @@ async function decodeBlocks(
   }
   // Losing the verification-gas check entirely is not a script failure, but it
   // does mean this run only measured decoding. It happens when every block
-  // encoded is newer than the latest attestation, i.e. the encode window is
-  // shorter than the time attestation lags the source chain.
+  // encoded is newer than the latest attestation, i.e. ENCODE_DEPTH is smaller
+  // than how far attestation lags the source chain, or attestation has stalled.
   if (skipped === numFiles) {
     console.warn(
       `WARNING: verification gas was never measured — all ${numFiles} transactions were skipped. ` +
-        `Every encoded block is newer than the latest attested height, so encode a longer window ` +
-        `(or wait for attestation) if this run is meant to exercise verifyAndEmit.`,
+        `Every encoded block is newer than the latest attested height: either attestation has ` +
+        `stalled or ENCODE_DEPTH is too small for how far attestation trails the head.`,
     );
   }
   console.log(`DONE (final pace: one transaction every ${pacer.currentDelayMs}ms)`);

@@ -34,10 +34,11 @@ export function blockNumberFromPath(pathToTxn: string): number | null {
  * broken prover.
  *
  * Attestation trails the source chain by a few minutes, so a block encoded
- * moments ago legitimately has no proof yet — this workflow encodes the newest
- * blocks it can find, so that is the common case, not the exception. A block at
- * or below the attested height is a different matter: the proof should exist,
- * and its absence means the prover is not doing its job.
+ * moments ago legitimately has no proof yet. The workflows encode ENCODE_DEPTH
+ * blocks behind the head to stay clear of that, but a stalled attestation (or a
+ * run with ENCODE_DEPTH unset) still produces such blocks. A block at or below
+ * the attested height is a different matter: the proof should exist, and its
+ * absence means the prover is not doing its job.
  *
  * @param reason - why the lookup was skipped
  * @param blockNumber - source-chain block the transaction came from, if known

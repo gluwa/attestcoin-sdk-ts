@@ -44,6 +44,26 @@ function rateLimiterFromEnv(): rateLimit.RequestRateLimiter {
 }
 
 /**
+ * Reads ENCODE_DEPTH: how many blocks behind the head to encode. For every new
+ * head N the block N - ENCODE_DEPTH is encoded instead, so the blocks handed to
+ * decode-blocks are old enough to be attested already and their proofs exist.
+ * Unset means 0, i.e. encode the head itself.
+ */
+function encodeDepthFromEnv(): number {
+  const raw = process.env.ENCODE_DEPTH;
+  if (!raw) {
+    return 0;
+  }
+
+  const depth = Number(raw);
+  if (!Number.isInteger(depth) || depth < 0) {
+    throw new Error(`ENCODE_DEPTH must be a non-negative integer, got '${raw}'`);
+  }
+
+  return depth;
+}
+
+/**
  * Gets all transaction receipts for a given block using regular Infura/compatible RPC format.
  * Uses hexadecimal block number format (e.g., "0x1a2b3c").
  *
@@ -149,8 +169,10 @@ async function encodeBlocks(rpcUrl: string, pathToStoreJson: string): Promise<vo
   const start = Date.now();
   const timeoutMinutes = parseInt(process.env.TIMEOUT_MINUTES || '2');
   const limiter = rateLimiterFromEnv();
+  const depth = encodeDepthFromEnv();
   console.log(`=== starting with timeout ${timeoutMinutes} mins ...`);
   console.log(`=== RPC rate limit: ${limiter.enabled ? `${limiter.maxRequestsPerSecond} req/s` : 'none'}`);
+  console.log(`=== encoding ${depth} blocks behind the head`);
 
   mkdirSync(pathToStoreJson, { recursive: true });
 
@@ -158,10 +180,17 @@ async function encodeBlocks(rpcUrl: string, pathToStoreJson: string): Promise<vo
 
   // Fire the event whenever the block changes.
   // We can also fire on 'safe' or 'finalized' blocks
-  provider.on('block', async (blockNumber) => {
+  provider.on('block', async (headNumber: number) => {
+    // The head only tells us a new block exists; encoding an older one costs the
+    // same RPC calls, since every block is fetched by number anyway.
+    const blockNumber = headNumber - depth;
     try {
-      // cost: (80 + 160 * <txns in block>)
-      await blockHandler('block', provider, blockNumber, pathToStoreJson);
+      if (blockNumber < 0) {
+        console.log(`... head ${headNumber} is fewer than ${depth} blocks from genesis; nothing to encode yet`);
+      } else {
+        // cost: (80 + 160 * <txns in block>)
+        await blockHandler(`block (head ${headNumber})`, provider, blockNumber, pathToStoreJson);
+      }
     } catch (err) {
       // A transient RPC error (e.g. `-32000 internal error` from the upstream
       // provider) should not kill the whole run. Log it and move on to the
