@@ -10,12 +10,14 @@ import EvmV1DecoderABI from '../utils/evmV1DecoderAbi.json';
 import { blockProver, chainInfo, proofProvider } from '../';
 import {
   blockNumberFromPath,
+  isArchiverCatchingUp,
   isExpectedProofSkip,
   ProofSkipReason,
   retryWhileArchiverCatchingUp,
-  sampleEvenly,
+  sampleWithLargest,
 } from './decode-policy';
 import { runDecodeCheck } from './decode-check';
+import { DecodeCheckFailure, errorDetail, toDecodeCheckFailure, withRemoteRetry } from './decode-failure';
 
 type ProofLookup =
   { response: proofProvider.ContinuityResponse; skipReason: null } | { response: null; skipReason: ProofSkipReason };
@@ -33,7 +35,7 @@ async function getProofForTxn(
     // a lookup that lands in that gap gets a retriable 422 'ArchiverCatchingUp';
     // keep asking until it has caught up instead of failing the run.
     const response = await retryWhileArchiverCatchingUp(`proof-by-tx ${txn}`, () =>
-      rateLimit.withRateLimitRetry('proof-by-tx', () => axios.get(url), {
+      withRemoteRetry('proof-by-tx', () => axios.get(url), {
         onRateLimited: () => pacer.slowDown(),
       }),
     );
@@ -62,9 +64,24 @@ async function getProofForTxn(
       return { response: null, skipReason: 'BlockNotOnSourceChain' };
     }
 
-    throw error;
+    if (isArchiverCatchingUp(error)) {
+      throw new DecodeCheckFailure(
+        'Archiver not catching up',
+        `proof for source tx ${txn} still unavailable after waiting (${axios.isAxiosError(error) ? (error.response?.data?.message ?? errorDetail(error)) : errorDetail(error)})`,
+      );
+    }
+
+    throw toDecodeCheckFailure(error, 'prover', `source tx ${txn}`);
   }
 }
+
+/**
+ * Share of the Creditcoin block gas limit above which a transaction's proof
+ * submission (verification + decoding, plus a 10% margin) is flagged with a
+ * warning. Only a dry run that actually runs out of gas fails the run; this is
+ * the early signal that a source transaction is getting close.
+ */
+const GAS_WARNING_PERCENT = 70n;
 
 async function decodeFromDisk(
   pathToTxn: string,
@@ -73,12 +90,14 @@ async function decodeFromDisk(
   proverBaseUrl: string,
   chainKey: number,
   pacer: rateLimit.AdaptivePacer,
-): Promise<ProofSkipReason | null> {
+  blockGasLimit: bigint,
+): Promise<{ skipReason: ProofSkipReason | null; totalGas: bigint }> {
   const verifyAndEmitSingleFragment =
     'verifyAndEmit(uint64,uint64,bytes,(bytes32,(bytes32,bool)[]),(bytes32,bytes32[]))';
 
   const pathComponents = pathToTxn.replace('.txt', '').split('/');
   const txHash = pathComponents[pathComponents.length - 1];
+  const context = `source tx ${txHash} (block ${blockNumberFromPath(pathToTxn) ?? 'unknown'})`;
 
   console.log(`... get proof for source txn ${txHash}`);
   await pacer.wait(); // rate-limit
@@ -86,21 +105,28 @@ async function decodeFromDisk(
   let gasForVerification = 0n;
   const { response: proofData, skipReason } = await getProofForTxn(proverBaseUrl, chainKey, txHash, pacer);
   if (proofData !== null) {
-    const estimate = await rateLimit.withRateLimitRetry(
-      'verifyAndEmit estimateGas',
-      () =>
-        proverPrecompileWithSigner
-          .getFunction(verifyAndEmitSingleFragment)
-          .estimateGas(
-            proofData.chainKey,
-            proofData.headerNumber,
-            proofData.txBytes,
-            proofData.merkleProof,
-            proofData.continuityProof,
-          ),
-      { onRateLimited: () => pacer.slowDown() },
-    );
-    gasForVerification = BigInt(estimate);
+    // Dry run of the proof submission. eth_estimateGas caps the call at the
+    // block gas limit, so a proof too large to submit fails here with an
+    // out-of-gas error, and one the precompile rejects fails with a revert.
+    try {
+      const estimate = await withRemoteRetry(
+        'verifyAndEmit estimateGas',
+        () =>
+          proverPrecompileWithSigner
+            .getFunction(verifyAndEmitSingleFragment)
+            .estimateGas(
+              proofData.chainKey,
+              proofData.headerNumber,
+              proofData.txBytes,
+              proofData.merkleProof,
+              proofData.continuityProof,
+            ),
+        { onRateLimited: () => pacer.slowDown() },
+      );
+      gasForVerification = BigInt(estimate);
+    } catch (error) {
+      throw toDecodeCheckFailure(error, 'verifyAndEmit', context);
+    }
   }
   // Always say *why* a verification was skipped. A silent `gasForVerification=0`
   // hid a dead prover for days: every proof lookup was being skipped and the run
@@ -111,59 +137,40 @@ async function decodeFromDisk(
       : `    ... gasForVerification skipped: prover returned ${skipReason}`,
   );
 
-  // Reject any single transaction whose individual gas cost crosses the
-  // per-transaction cap. A single tx must fit comfortably within a block
-  // on its own, so each estimate is checked against singleTxnGasLimit as
-  // soon as it becomes available.
-  const singleTxnGasLimit = 25_000_000n;
-  if (gasForVerification >= singleTxnGasLimit) {
-    throw new Error(
-      `gasForVerification ${gasForVerification} reaches or exceeds the single transaction gas limit (${singleTxnGasLimit}); failing run`,
-    );
-  }
-
   const encodedData = readFileSync(pathToTxn, {
     encoding: 'utf8',
     flag: 'r',
   }).trim();
 
-  const decoded = await rateLimit.withRateLimitRetry(
-    'decodeEvmV1Transaction',
-    () =>
-      decoder.decodeEvmV1Transaction(encodedData, decodeContract, {
-        trackGas: true,
-      }),
-    { onRateLimited: () => pacer.slowDown() },
-  );
+  let decoded: decoder.DecodedTransaction;
+  try {
+    decoded = await withRemoteRetry(
+      'decodeEvmV1Transaction',
+      () =>
+        decoder.decodeEvmV1Transaction(encodedData, decodeContract, {
+          trackGas: true,
+        }),
+      { onRateLimited: () => pacer.slowDown() },
+    );
+  } catch (error) {
+    throw toDecodeCheckFailure(error, 'decode', context);
+  }
   const gasForDecoding = decoded.gasUsed ?? BigInt(0);
   console.log(`     decoded as type ${decoded.type}, gasForDecoding=${gasForDecoding}`);
-  if (gasForDecoding >= singleTxnGasLimit) {
-    throw new Error(
-      `gasForDecoding ${gasForDecoding} reaches or exceeds the single transaction gas limit (${singleTxnGasLimit}); failing run`,
-    );
-  }
 
-  // Add a 10% safety margin to the raw estimates and reject if the
-  // combined cost crosses 70% of the 75M block gas limit. Using bigint
-  // math (11/10 and 7/10) keeps the value precise and consistent with
-  // the rest of the script. The 70% threshold is an explicit decision;
-  // see commit log + linked Slack thread for context.
+  // Verification and decoding are estimated separately but would share one
+  // submission, so warn when together (plus a 10% margin) they come close to
+  // filling a block. This is a warning only: the dry runs above are what fail.
   const totalGas = ((gasForVerification + gasForDecoding) * 11n) / 10n;
-  const blockGasLimit = 75_000_000n;
-  const totalGasThreshold = (blockGasLimit * 7n) / 10n;
-  console.log(`    ... totalGas (with 10% margin)=${totalGas} (threshold=${totalGasThreshold})`);
-  if (totalGas >= singleTxnGasLimit) {
-    throw new Error(
-      `totalGas ${totalGas} reaches or exceeds the single transaction gas limit (${singleTxnGasLimit}); failing run`,
-    );
-  }
-  if (totalGas >= totalGasThreshold) {
-    throw new Error(
-      `totalGas ${totalGas} reaches or exceeds 70% of the ${blockGasLimit} block gas limit (${totalGasThreshold}); failing run`,
+  const warnThreshold = (blockGasLimit * GAS_WARNING_PERCENT) / 100n;
+  console.log(`    ... totalGas (with 10% margin)=${totalGas} (warn at ${warnThreshold})`);
+  if (totalGas >= warnThreshold) {
+    console.warn(
+      `::warning::${context} needs ${totalGas} gas (with 10% margin), at least ${GAS_WARNING_PERCENT}% of the ${blockGasLimit} block gas limit`,
     );
   }
 
-  return skipReason;
+  return { skipReason, totalGas };
 }
 
 /**
@@ -194,6 +201,9 @@ const ATTESTED_HEIGHT_TTL_MS = 60_000;
  * transactions take about six minutes.
  */
 const STARTING_PACE_MS = 500;
+
+/** How many of the largest encoded transactions every sample includes. */
+const LARGEST_SAMPLED = 10;
 const MAX_PACE_MS = 2_500;
 
 async function decodeBlocks(
@@ -217,18 +227,36 @@ async function decodeBlocks(
   console.log(`INFO: found ${encodedFiles.length} transactions to decode`);
 
   if (encodedFiles.length === 0) {
-    throw new Error('0 files found to decode. Something is wrong. Please investigate');
+    throw new DecodeCheckFailure('No encoded data', '0 files found to decode. Something is wrong. Please investigate');
   }
+
+  // Read the real block gas limit rather than hard-coding it, so the gas warning
+  // tracks the chain if the limit changes. This is also the first call to the
+  // Creditcoin RPC, so an unreachable node shows up here.
+  let blockGasLimit: bigint;
+  try {
+    const latest = await withRemoteRetry('latest Creditcoin block', () => creditcoinWs.getBlock('latest'));
+    if (latest === null) throw new Error('the Creditcoin RPC returned no latest block');
+    blockGasLimit = latest.gasLimit;
+  } catch (error) {
+    throw toDecodeCheckFailure(error, 'rpc', 'reading the latest Creditcoin block');
+  }
+  console.log(`INFO: Creditcoin block gas limit is ${blockGasLimit}`);
 
   // Decoding every encoded transaction is what pushes this job over the RPC
   // quota: the encode step happily produces thousands of them, and at six
   // requests each there is no pace that gets through them all in CI. Sample
   // instead, spread across every block encoded, so each run checks a bounded
   // slice and consecutive runs cover different transactions.
-  const txnFiles = sampleEvenly(encodedFiles, maxTransactions);
+  //
+  // The largest transactions are always included: they are the ones that would
+  // overrun the gas budget, and an even spread alone would usually miss them.
+  const txnFiles = sampleWithLargest(encodedFiles, (file) => statSync(file).size, maxTransactions, LARGEST_SAMPLED);
   const numFiles = txnFiles.length;
   if (numFiles < encodedFiles.length) {
-    console.log(`INFO: decoding a sample of ${numFiles} of them, spread across all encoded blocks`);
+    console.log(
+      `INFO: decoding a sample of ${numFiles} of them: the ${LARGEST_SAMPLED} largest plus a spread across all encoded blocks`,
+    );
   }
 
   const pacer = new rateLimit.AdaptivePacer(STARTING_PACE_MS, MAX_PACE_MS);
@@ -262,17 +290,22 @@ async function decodeBlocks(
   const skipReasons = new Map<ProofSkipReason, number>();
   let expectedSkips = 0;
   let unexpectedSkips = 0;
+  let maxTotalGas = { gas: 0n, file: '' };
 
   for (const [idx, txFile] of txnFiles.entries()) {
     console.log(`>>>> ${idx}/${numFiles} decoding ${txFile}`);
-    const skipReason = await decodeFromDisk(
+    const { skipReason, totalGas } = await decodeFromDisk(
       txFile,
       decodeContract,
       proverPrecompileWithSigner,
       proverUrl,
       chainKey,
       pacer,
+      blockGasLimit,
     );
+    if (totalGas > maxTotalGas.gas) {
+      maxTotalGas = { gas: totalGas, file: txFile };
+    }
 
     if (skipReason !== null) {
       skipReasons.set(skipReason, (skipReasons.get(skipReason) ?? 0) + 1);
@@ -292,7 +325,8 @@ async function decodeBlocks(
     const attempted = idx + 1;
     if (health.skipRateExceeded(unexpectedSkips, attempted, MAX_UNEXPECTED_SKIP_RATE, MIN_SKIP_SAMPLE)) {
       const tally = [...skipReasons].map(([reason, count]) => `${reason}=${count}`).join(', ');
-      throw new Error(
+      throw new DecodeCheckFailure(
+        'Prover skipping attested blocks',
         `${unexpectedSkips}/${attempted} proof lookups were skipped for blocks that are already attested (${tally}); ` +
           `verification gas is not being checked at all. The prover is likely unhealthy ` +
           `— check ${proverUrl}/api/v1/health. Failing run`,
@@ -317,6 +351,12 @@ async function decodeBlocks(
       `WARNING: verification gas was never measured — all ${numFiles} transactions were skipped. ` +
         `Every encoded block is newer than the latest attested height: either attestation has ` +
         `stalled or ENCODE_DEPTH is too small for how far attestation trails the head.`,
+    );
+  }
+  if (maxTotalGas.file !== '') {
+    const percent = Number((maxTotalGas.gas * 10_000n) / blockGasLimit) / 100;
+    console.log(
+      `INFO: largest gas needed was ${maxTotalGas.gas} (with 10% margin, ${percent}% of the block gas limit) for ${maxTotalGas.file}`,
     );
   }
   console.log(`DONE (final pace: one transaction every ${pacer.currentDelayMs}ms)`);

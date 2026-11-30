@@ -98,6 +98,43 @@ export function sampleEvenly<T>(items: T[], limit: number): T[] {
   return sampled;
 }
 
+/**
+ * Like {@link sampleEvenly}, but always keeps the `largest` biggest items. The
+ * biggest transactions are the ones most likely to overrun the gas budget, and
+ * an even spread of 150 out of thousands would usually miss them.
+ *
+ * @param items - the full, sorted work list
+ * @param sizeOf - size of an item, e.g. its encoded file size
+ * @param limit - maximum items to keep; `0` or less keeps everything
+ * @param largest - how many of the biggest items to always keep
+ * @returns the sample, in the same order as `items`
+ *
+ * @example
+ * ```ts
+ * sampleWithLargest(['a', 'bb', 'c', 'd', 'eeee'], (s) => s.length, 3, 1); // ['a', 'c', 'eeee']
+ * ```
+ */
+export function sampleWithLargest<T>(items: T[], sizeOf: (item: T) => number, limit: number, largest: number): T[] {
+  if (limit <= 0 || items.length <= limit) {
+    return items;
+  }
+
+  const keep = Math.min(Math.max(largest, 0), limit);
+  const bySizeDesc = items.map((item, index) => ({ index, size: sizeOf(item) })).sort((a, b) => b.size - a.size);
+  const chosen = new Set(bySizeDesc.slice(0, keep).map(({ index }) => index));
+
+  // sampleEvenly treats a limit of 0 as "keep everything", so skip it when the
+  // largest items already fill the sample
+  if (limit > keep) {
+    const restIndexes = items.map((_, index) => index).filter((index) => !chosen.has(index));
+    for (const index of sampleEvenly(restIndexes, limit - keep)) {
+      chosen.add(index);
+    }
+  }
+
+  return [...chosen].sort((a, b) => a - b).map((index) => items[index]);
+}
+
 /** How long to wait between proof lookups while the archiver catches up. */
 export const ARCHIVER_RETRY_INTERVAL_MS = 5_000;
 

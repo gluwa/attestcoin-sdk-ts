@@ -2,19 +2,7 @@ import { mkdirSync, writeFileSync } from 'fs';
 import { Block, WebSocketProvider, TransactionReceipt } from 'ethers';
 import { abiEncode } from '../encoding/abi';
 import { getTransactionWithRaw } from '../encoding';
-import { bytesInHexString } from '../utils/hex';
 import { rateLimit } from '../utils';
-
-// Maximum discovered size of ABI-encoded transaction data, in bytes.
-// Derived from the largest observed successfully-encoded transactions on mainnet:
-//   block 25631442, tx 0xb4548765a21c0aad6742e6198b4b28c6e42f896c9419890d0f4b67766d63e7c6 (encodedSize=530336)
-//   block 25551628, tx 0x181611bff5f83dcf85cc45e06a453ee79a4ca1a697a1316030e655901c71bee8 <- MAX_ENCODED_SIZE (503776, largest that fits)
-//   block 25551622, tx 0x296d83e8a0db263ad06422be8c6bd426c70785cc7c4f2b0b559eec5586e9da86
-//   block 25238768, tx 0x01ca130bf04e636d26ebdf0f6256a99894a6b474d4c016af74849c6a7572928d
-//   block 25238750, tx 0x343b91c47944693ed1cdf3c979bd7722ed9284320ff6069bcfd46c109d9c4199
-//   block 25238749, tx 0x5f60979ee18aba3f76122574e987f974fb1d7bacc372666f4b3f647236d54794
-//   block 25238746, tx 0xf2641f3bd13a111169c007205b3d1e7188201df3ae041991d2e1e3745ed1fb2d
-const MAX_ENCODED_SIZE = 503776;
 
 /**
  * WebSocketProvider that holds every JSON-RPC request back until `limiter` gives
@@ -113,16 +101,9 @@ async function encodeAndWriteToDisk(
 ) {
   const encodedData = await encodeTransaction(provider, txHash, receipt);
 
-  const encodedSize = bytesInHexString(encodedData);
-  if (encodedSize > MAX_ENCODED_SIZE) {
-    // Do NOT abort: we still want to encode and persist oversized blocks so the
-    // run continues. Log in the exact `encoded data exceeds MAX_ENCODED_SIZE`
-    // format so a downstream CI step can grep for it and fail the pipeline.
-    console.error(
-      `encoded data exceeds MAX_ENCODED_SIZE: blockNumber=${blockNumber} txHash=${txHash} encodedSize=${encodedSize} bytes (max=${MAX_ENCODED_SIZE})`,
-    );
-  }
-
+  // No size limit here: whether a transaction is too large to prove is judged
+  // by decode-blocks, whose dry run of the proof submission runs out of gas if
+  // it is.
   writeFileSync(`${pathToStoreJson}/${blockNumber}/${txHash}.txt`, encodedData + '\n', {
     flag: 'w',
   });

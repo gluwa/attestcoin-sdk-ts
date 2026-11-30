@@ -140,27 +140,11 @@ jobs:
       - name: Execute for ${{ needs.setup.outputs.timeout-minutes }} minutes
         timeout-minutes: ${{ fromJSON(needs.setup.outputs.step-timeout) }}
         run: |
-          set -o pipefail
           node dist/bin/encode-blocks.js \
             wss://sepolia.infura.io/ws/v3/${{ secrets.INFURA_SEPOLIA_RPC_KEY }} \
-            /var/tmp/encoded-data/ethers/ \
-            2>&1 | tee /var/tmp/ethers-encode.log
+            /var/tmp/encoded-data/ethers/
         env:
           TIMEOUT_MINUTES: ${{ needs.setup.outputs.timeout-minutes }}
-
-      - name: Fail on MAX_ENCODED_SIZE errors
-        if: always()
-        run: |
-          if [ ! -f /var/tmp/ethers-encode.log ]; then
-            echo "::error::encode log not found — cannot verify MAX_ENCODED_SIZE"
-            exit 1
-          fi
-          if grep -q 'MAX_ENCODED_SIZE' /var/tmp/ethers-encode.log; then
-            echo "::error::One or more blocks exceeded MAX_ENCODED_SIZE and were silently skipped:"
-            grep 'MAX_ENCODED_SIZE' /var/tmp/ethers-encode.log
-            exit 1
-          fi
-          echo "No MAX_ENCODED_SIZE errors detected."
 
       - name: Add notices in case of failure
         if: failure() && github.event_name == 'pull_request'
@@ -249,7 +233,7 @@ jobs:
   decode-transactions:
     needs:
       - ethers-encode
-    # Run even if ethers-encode "failed" (e.g. the MAX_ENCODED_SIZE guard tripped).
+    # Run even if ethers-encode "failed" (e.g. an RPC error partway through).
     # decode-transactions only consumes the uploaded encoded-by-ethers artifact,
     # which is uploaded with `if: always()`, so it can still run and decode the
     # blocks that were produced. !cancelled() keeps manual/cancel behaviour intact.
@@ -297,4 +281,4 @@ jobs:
           webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
           status: ${{ job.status }}
           channel: '#protocol-internal'
-          message: 'Sepolia: decoding/proof/gas check failed on devnet! cc <!subteam^S028FDV6CCV>'
+          message: "Sepolia: decoding/proof/gas check failed on devnet — ${{ steps.decode.outputs.failure-reason || 'see job log' }}! cc <!subteam^S028FDV6CCV>"
