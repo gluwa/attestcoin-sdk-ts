@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync } from 'fs';
-import { Block, WebSocketProvider, TransactionReceipt } from 'ethers';
+import { Block, WebSocketProvider, TransactionReceipt, type WebSocketLike } from 'ethers';
 import { abiEncode } from '../encoding/abi';
 import { getTransactionWithRaw } from '../encoding';
 import { rateLimit } from '../utils';
@@ -49,6 +49,20 @@ function encodeDepthFromEnv(): number {
   }
 
   return depth;
+}
+
+/**
+ * Sepolia and Ethereum add a block every ~12s, so a minute without a new head, or spent on one
+ * block, means the RPC has stalled. Well inside the step timeout, so a stall fails the run with
+ * this message even when it starts just before TIMEOUT_MINUTES runs out. Same as the Rust encoder.
+ */
+const BLOCK_FETCH_TIMEOUT_MS = 60_000;
+
+/** Fails the run as a block fetch timeout, annotated so GitHub shows why on the run page. */
+function failBlockFetchTimeout(detail: string): never {
+  console.log(`::error title=Block fetch timeout::${detail}`);
+  console.error(`Error: block fetch timeout: ${detail}`);
+  process.exit(1);
 }
 
 /**
@@ -160,12 +174,39 @@ async function encodeBlocks(rpcUrl: string, pathToStoreJson: string): Promise<vo
 
   const provider = new RateLimitedWebSocketProvider(rpcUrl, limiter);
 
+  // ethers neither reconnects nor reports a closed socket, so without this the run would
+  // only notice through the head timeout below.
+  (provider.websocket as WebSocketLike & { onclose: ((event: { code: number }) => void) | null }).onclose = (event) => {
+    console.error(`Error: the RPC closed the new block subscription (WebSocket close code ${event.code})`);
+    process.exit(1);
+  };
+
+  let lastHead: number | undefined;
+  let headTimer: NodeJS.Timeout | undefined;
+  const awaitNextHead = () => {
+    clearTimeout(headTimer);
+    headTimer = setTimeout(() => {
+      const since = lastHead === undefined ? 'subscribing' : `head ${lastHead}`;
+      failBlockFetchTimeout(`no new head from the RPC within ${BLOCK_FETCH_TIMEOUT_MS / 1000}s of ${since}`);
+    }, BLOCK_FETCH_TIMEOUT_MS);
+  };
+  awaitNextHead();
+
   // Fire the event whenever the block changes.
   // We can also fire on 'safe' or 'finalized' blocks
   provider.on('block', async (headNumber: number) => {
+    lastHead = headNumber;
+    awaitNextHead();
+
     // The head only tells us a new block exists; encoding an older one costs the
     // same RPC calls, since every block is fetched by number anyway.
     const blockNumber = headNumber - depth;
+    // Unlike the RPC errors caught below, a stalled fetch fails the whole run.
+    const blockTimer = setTimeout(
+      () =>
+        failBlockFetchTimeout(`fetching and encoding block ${blockNumber} took over ${BLOCK_FETCH_TIMEOUT_MS / 1000}s`),
+      BLOCK_FETCH_TIMEOUT_MS,
+    );
     try {
       if (blockNumber < 0) {
         console.log(`... head ${headNumber} is fewer than ${depth} blocks from genesis; nothing to encode yet`);
@@ -178,6 +219,8 @@ async function encodeBlocks(rpcUrl: string, pathToStoreJson: string): Promise<vo
       // provider) should not kill the whole run. Log it and move on to the
       // next block — we'd rather skip one block than abort 60 minutes of work.
       console.error(`!!! skipping block ${blockNumber} due to error:`, err);
+    } finally {
+      clearTimeout(blockTimer);
     }
 
     if (Math.floor((Date.now() - start) / 60000) >= timeoutMinutes) {
