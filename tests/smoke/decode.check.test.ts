@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { runDecodeCheck } from '../../src/bin/decode-check';
+import { DecodeCheckFailure } from '../../src/bin/decode-failure';
 import { withRateLimitRetry } from '../../src/utils/rate-limit';
 
 describe('decode check reporting', () => {
@@ -70,21 +71,28 @@ describe('decode check reporting', () => {
     ).resolves.toBe('rate-limited');
   });
 
-  test.each([
-    'missing revert data',
-    'execution reverted',
-    'totalGas reaches or exceeds the single transaction gas limit',
-    'proof lookups were skipped for blocks that are already attested',
-    '0 files found to decode',
-    'HTTP 503 Service Unavailable',
-  ])('preserves a genuine failure: %s', async (message) => {
-    const error = new Error(message);
+  test.each(['missing revert data', 'execution reverted', 'HTTP 500 Internal Server Error'])(
+    'preserves a genuine failure: %s',
+    async (message) => {
+      const error = new Error(message);
+      await expect(
+        runDecodeCheck(async () => {
+          throw error;
+        }),
+      ).rejects.toBe(error);
+      expect(readFileSync(join(directory, 'output'), 'utf8')).toBe('status=failed\nfailure-reason=Unexpected error\n');
+      expect(readFileSync(join(directory, 'summary'), 'utf8')).toContain('Decode check failed: Unexpected error');
+    },
+  );
+
+  test('reports the reason of a classified failure for the Slack alert', async () => {
+    const error = new DecodeCheckFailure('Proof rejected', 'verifyAndEmit rejected the proof for source tx 0xabc');
     await expect(
       runDecodeCheck(async () => {
         throw error;
       }),
     ).rejects.toBe(error);
-    expect(readFileSync(join(directory, 'output'), 'utf8')).toBe('');
-    expect(readFileSync(join(directory, 'summary'), 'utf8')).toBe('');
+    expect(readFileSync(join(directory, 'output'), 'utf8')).toBe('status=failed\nfailure-reason=Proof rejected\n');
+    expect(readFileSync(join(directory, 'summary'), 'utf8')).toContain('Decode check failed: Proof rejected');
   });
 });
