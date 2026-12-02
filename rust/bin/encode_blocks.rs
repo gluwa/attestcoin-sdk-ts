@@ -287,6 +287,17 @@ async fn block_handler(
     Ok(())
 }
 
+/// Sepolia and Ethereum add a block every ~12s, so a minute without a new head, or spent on
+/// one block, means the RPC has stalled. Well inside the step timeout, so a stall fails the
+/// run with this message even when it starts just before `TIMEOUT_MINUTES` runs out.
+const BLOCK_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Fails the run as a block fetch timeout, annotated so GitHub shows why on the run page.
+fn block_fetch_timeout(detail: String) -> anyhow::Error {
+    println!("::error title=Block fetch timeout::{detail}");
+    anyhow::anyhow!("block fetch timeout: {detail}")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = CliArguments::parse();
@@ -308,7 +319,19 @@ async fn main() -> Result<()> {
     let subscriber = provider.subscribe_blocks().await?;
     let mut stream = subscriber.into_stream();
     let mut last_seen_block: Option<u64> = None;
-    'outer: while let Some(block) = stream.next().await {
+    'outer: loop {
+        let block = match tokio::time::timeout(BLOCK_FETCH_TIMEOUT, stream.next()).await {
+            Ok(Some(block)) => block,
+            Ok(None) => anyhow::bail!("the RPC closed the new block subscription"),
+            Err(_) => {
+                let since = last_seen_block
+                    .map_or_else(|| "subscribing".to_string(), |n| format!("head {n}"));
+                return Err(block_fetch_timeout(format!(
+                    "no new head from the RPC within {}s of {since}",
+                    BLOCK_FETCH_TIMEOUT.as_secs()
+                )));
+            }
+        };
         if last_seen_block == Some(block.number) {
             println!(
                 "    skipping duplicate notification for block --- {:?}",
@@ -329,13 +352,22 @@ async fn main() -> Result<()> {
             match head_number.checked_sub(depth) {
                 Some(block_number) => {
                     println!("head --- {head_number:?}");
-                    let _ = block_handler(
-                        provider.clone(),
-                        limiter.clone(),
-                        block_number,
-                        args.path_to_store_json.clone(),
+                    let handled = tokio::time::timeout(
+                        BLOCK_FETCH_TIMEOUT,
+                        block_handler(
+                            provider.clone(),
+                            limiter.clone(),
+                            block_number,
+                            args.path_to_store_json.clone(),
+                        ),
                     )
                     .await;
+                    if handled.is_err() {
+                        return Err(block_fetch_timeout(format!(
+                            "fetching and encoding block {block_number} took over {}s",
+                            BLOCK_FETCH_TIMEOUT.as_secs()
+                        )));
+                    }
                 }
                 None => println!(
                     "... head {head_number} is fewer than {depth} blocks from genesis; nothing to encode yet"
